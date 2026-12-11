@@ -26,10 +26,17 @@ jobs:
       # toolchains are needed (ring's build script finds a working cc).
       - name: Install zig
         run: |
-          ZIG_VERSION=0.14.1
+          ZIG_VERSION=0.17.1
           ARCH=$(uname -m)
-          curl -sL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-${ARCH}-${ZIG_VERSION}.tar.xz" | tar xJ
-          echo "$PWD/zig-linux-${ARCH}-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          case "$ARCH" in
+            x86_64)  SHA=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+            aarch64) SHA=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
+            *) echo "unsupported arch: $ARCH"; exit 1 ;;
+          esac
+          curl -sL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ARCH}-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "$SHA  zig.tar.xz" | sha256sum -c
+          tar xJf zig.tar.xz
+          echo "$PWD/zig-${ARCH}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           zig version
       - name: Install cargo-zigbuild
         run: pipx install cargo-zigbuild
