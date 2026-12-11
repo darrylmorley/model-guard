@@ -1,15 +1,29 @@
 # model-guard
 
-A tiny (~500-line, 5 MB) Rust reverse proxy that sits in front of
-[llama-swap](https://github.com/mostlygeek/llama-swap) (or any
-OpenAI-compatible server) and blocks requests for configurable models while
-configurable conditions hold — so a big LLM load can't evict or disrupt a
-running job on a machine that shares GPU memory between workloads.
+A tiny (~500-line, 5 MB) Rust reverse proxy that sits in front of any
+OpenAI-compatible model server (llama-swap, llama.cpp, vLLM, Ollama, …) and
+blocks requests for **any** model — while **any** condition you define holds.
 
-## Why this exists
+It is model-agnostic and workload-agnostic by design:
 
-This tool was built for a single-APU box (AMD Radeon 8060S, 128 GB unified
-memory, ROCm) that serves two workloads from the same pool of RAM/VRAM:
+- **Any model**: guard by exact name or glob (`flash-next`, `*-35b-*`, `qwen*`,
+  or `*` for everything).
+- **Any condition**: a job queue being non-empty (ComfyUI is the built-in
+  example, but any endpoint exposing `queue_running`/`queue_pending` works),
+  system memory dropping below a threshold, or unconditionally.
+- **Any upstream**: anything that speaks the OpenAI chat/completions API.
+
+The typical use: a machine that shares one pool of GPU memory between several
+workloads (image generation, LLM serving, …), where starting the wrong model
+at the wrong time evicts or disrupts a job that's already running. The guard
+enforces one rule — *"don't start that load right now"* — and otherwise stays
+completely out of the way.
+
+## Origin story: ComfyUI + llama-swap on one APU
+
+ComfyUI is the *example* condition, not a dependency — but it's where this
+tool came from. It was built for a single-APU box (AMD Radeon 8060S, 128 GB
+unified memory, ROCm) that serves two workloads from the same pool of RAM/VRAM:
 
 - **ComfyUI** running FLUX.2 image generation (~15 GiB resident, managed by
   [comfy-aimdo](https://github.com/Rattusx/ComfyUI-AIMDO) for dynamic
@@ -33,13 +47,17 @@ guard sits in the middle and enforces the one rule neither tool can express:
 > **Don't load a guarded model while the guard conditions say the machine is
 > busy.**
 
+Everything ComfyUI-specific in the tool is confined to one optional condition
+kind (`comfyui_queue`) and its default URL. Strip it out and you have a
+plain memory-pressure / job-queue guard for any workload on any Linux box.
+
 ## What it does
 
 ```
-clients ──> model-guard  :8080  ──> llama-swap  :8081
-              (this)                  (llama-swap's original port, moved)
+clients ──> model-guard  :8080  ──> any OpenAI-compatible server
+              (this)                (llama-swap, llama.cpp, vLLM, ...)
                 │
-                └── condition checks (ComfyUI queue, /proc/meminfo, ...)
+                └── condition checks (job queues, /proc/meminfo, ...)
 ```
 
 - Only **POST** bodies are inspected; GETs (`/v1/models`, etc.) always pass
@@ -55,8 +73,9 @@ clients ──> model-guard  :8080  ──> llama-swap  :8081
   header, so llama-swap's own auth still applies end-to-end.
 - **Fail open** (default): if a condition check itself fails (endpoint down,
   non-2xx response, unparseable body), the request is forwarded. A broken
-  ComfyUI should not take the LLM API down with it. Set `fail_open: false`
-  (or `GUARD_FAIL_OPEN=false`) to block when the machine state is unknown.
+  condition source should not take the model API down with it. Set
+  `fail_open: false` (or `GUARD_FAIL_OPEN=false`) to block when the machine
+  state is unknown.
 - Streaming responses (SSE token streams) are proxied through as a byte
   stream; request bodies are buffered up to 32 MiB just to read the `model`
   field.
@@ -73,7 +92,7 @@ Built-in condition kinds:
 
 | Kind | Busy when | Notes |
 |---|---|---|
-| `comfyui_queue` | `queue_running` or `queue_pending` is non-empty | `url` optional, defaults to `http://127.0.0.1:8188/queue` |
+| `comfyui_queue` | `queue_running` or `queue_pending` is non-empty | `url` optional, defaults to `http://127.0.0.1:8188/queue`. Despite the name, works with **any** endpoint exposing that JSON shape — ComfyUI, or your own job queue behind a tiny shim |
 | `mem_available_below_gib` | `MemAvailable` in `/proc/meminfo` is below `gib` | works on any Linux box, no ComfyUI needed |
 | `always` | never idle | unconditional block |
 
@@ -126,16 +145,21 @@ that matches both.
 
 ## What it suits
 
-- **Single-machine, multi-workload GPU boxes** where an image/video generator
-  and one or more LLM servers share unified memory or a small VRAM budget, and
-  you want *some* model to always win.
+- **Single-machine, multi-workload GPU boxes** where an image/video generator,
+  an LLM server, or several of them share unified memory or a small VRAM
+  budget, and you want *some* workload to always win.
 - **Shared machines** where you can't trust every client to check "is the
   renderer busy?" before requesting a 90 GiB model — the guard makes the rule
   enforcement server-side.
 - **llama-swap users** who want a pre-load gate without patching llama-swap.
   It's a pure passthrough proxy: any OpenAI-compatible client works unchanged.
 - **Plain memory-pressure guards**: with just the `mem_available_below_gib`
-  condition it protects *any* workload on any Linux box, ComfyUI or not.
+  condition it protects *any* workload on any Linux box — training runs, video
+  generation, a resident model you never want evicted — with no ComfyUI or
+  image tooling involved at all.
+- **Job-queue guards**: point `comfyui_queue` at anything that reports a
+  non-empty queue (with a few lines of shim if it doesn't speak that JSON
+  shape) and guard model loads behind it.
 
 It is *not* a memory manager, scheduler, or VRAM optimizer — it enforces
 configurable binary rules and otherwise stays out of the way. If your box has
@@ -230,7 +254,7 @@ ss -tlnp | grep -E ':(8080|8081)\b'
 
 ## Verified behaviour
 
-| ComfyUI state | Request | Result |
+| Machine state | Request | Result |
 |---|---|---|
 | idle | POST guarded model | forwarded (upstream auth applies) |
 | **busy** | POST guarded model | **503 blocked** |
