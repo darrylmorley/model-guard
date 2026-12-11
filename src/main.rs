@@ -1,4 +1,4 @@
-// comfy-guard: a lightweight reverse proxy in front of llama-swap (or any
+// model-guard: a lightweight reverse proxy in front of llama-swap (or any
 // OpenAI-compatible server) that blocks requests for "guarded" models while
 // one or more conditions hold — e.g. ComfyUI is actively rendering, or system
 // memory available is below a threshold — so a big LLM load can't evict /
@@ -21,6 +21,8 @@ use axum::{
     routing::any,
     Json, Router,
 };
+mod setup;
+
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
@@ -273,8 +275,7 @@ fn load_env_config() -> Config {
             });
         }
     } else {
-        let guarded =
-            env::var("GUARD_MODELS").unwrap_or_else(|_| "flash-next,Qwen3.8 Flash Next".to_string());
+        let guarded = env::var("GUARD_MODELS").unwrap_or_default();
         for pattern in guarded.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let mut conditions = vec![Condition::ComfyQueue(comfy_url.clone())];
             if let Some(g) = mem_gib {
@@ -345,7 +346,7 @@ fn extract_model(body: &[u8]) -> Option<String> {
 fn json_error(status: StatusCode, msg: &str) -> Response<Body> {
     (
         status,
-        Json(serde_json::json!({"error": {"message": msg, "type": "comfy_guard"}})),
+        Json(serde_json::json!({"error": {"message": msg, "type": "model_guard"}})),
     )
         .into_response()
 }
@@ -410,14 +411,14 @@ async fn proxy_handler(State(state): State<AppState>, req: Request<Body>) -> Res
                     return json_error(
                         StatusCode::SERVICE_UNAVAILABLE,
                         &format!(
-                            "comfy-guard: {reason}; request blocked to protect the running job. Retry shortly."
+                            "model-guard: {reason}; request blocked to protect the running job. Retry shortly."
                         ),
                     );
                 }
                 if check_failed && !cfg.fail_open {
                     return json_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "comfy-guard: guard state unknown; request blocked (fail-closed).",
+                        "model-guard: guard state unknown; request blocked (fail-closed).",
                     );
                 }
                 // otherwise: idle (or fail-open past a failed check) -> proceed
@@ -528,8 +529,66 @@ fn describe_rules(rules: &[Rule]) -> String {
         .join(", ")
 }
 
+/// Parse `model-guard setup [--upstream URL] [--comfy-url URL] [--output PATH]
+/// [--scan-dir DIR]...` into Options.
+fn parse_setup_args(args: &[String]) -> Result<setup::Options, String> {
+    let mut upstream = env::var("GUARD_UPSTREAM")
+        .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+    let mut comfy_url = env::var("COMFY_QUEUE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8188/queue".to_string());
+    let mut output = PathBuf::from("model-guard.json");
+    let mut scan_dirs: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--upstream" => {
+                i += 1;
+                upstream = args.get(i).cloned().ok_or("--upstream needs a value")?;
+            }
+            "--comfy-url" => {
+                i += 1;
+                comfy_url = args.get(i).cloned().ok_or("--comfy-url needs a value")?;
+            }
+            "--output" => {
+                i += 1;
+                output = PathBuf::from(args.get(i).cloned().ok_or("--output needs a value")?);
+            }
+            "--scan-dir" => {
+                i += 1;
+                scan_dirs.push(PathBuf::from(args.get(i).cloned().ok_or("--scan-dir needs a value")?));
+            }
+            other => return Err(format!("unknown setup option '{other}'")),
+        }
+        i += 1;
+    }
+    if scan_dirs.is_empty() {
+        scan_dirs = setup::default_scan_dirs();
+    }
+    Ok(setup::Options { upstream, comfy_url, output, scan_dirs })
+}
+
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("setup") {
+        let opts = match parse_setup_args(&args[1..]) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("model-guard setup: {e}");
+                std::process::exit(2);
+            }
+        };
+        match setup::run(&opts).await {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("model-guard setup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let mut config = load_env_config();
     let config_path = env::var("GUARD_CONFIG").ok().map(PathBuf::from);
 
@@ -556,6 +615,12 @@ async fn main() {
         }
     }
 
+    if config.rules.is_empty() {
+        eprintln!(
+            "[guard] WARNING: no guard rules configured — all requests will be forwarded. \
+             Set GUARD_MODELS / GUARD_RULES / GUARD_CONFIG, or run 'model-guard setup'."
+        );
+    }
     eprintln!(
         "[guard] listen={} upstream={} rules=[{}] fail_open={}",
         config.listen_addr,

@@ -1,4 +1,4 @@
-# comfy-guard
+# model-guard
 
 A tiny (~500-line, 5 MB) Rust reverse proxy that sits in front of
 [llama-swap](https://github.com/mostlygeek/llama-swap) (or any
@@ -36,7 +36,7 @@ guard sits in the middle and enforces the one rule neither tool can express:
 ## What it does
 
 ```
-clients ──> comfy-guard  :8080  ──> llama-swap  :8081
+clients ──> model-guard  :8080  ──> llama-swap  :8081
               (this)                  (llama-swap's original port, moved)
                 │
                 └── condition checks (ComfyUI queue, /proc/meminfo, ...)
@@ -48,7 +48,7 @@ clients ──> comfy-guard  :8080  ──> llama-swap  :8081
   any of that rule's conditions is busy, the request is rejected with HTTP 503:
 
   ```json
-  {"error":{"message":"comfy-guard: ComfyUI queue is busy; request blocked to protect the running job. Retry shortly.","type":"comfy_guard"}}
+  {"error":{"message":"model-guard: ComfyUI queue is busy; request blocked to protect the running job. Retry shortly.","type":"model_guard"}}
   ```
 
 - Otherwise the request is forwarded untouched — including the `Authorization`
@@ -83,7 +83,7 @@ Set `GUARD_CONFIG=/path/to/config.json`. The file is **hot-reloaded** on
 change (polled every 2 s): invalid edits are rejected and the last valid
 config stays in effect; deleting the file also keeps the last valid config
 (deliberately fail-safe — re-creating it reloads). See
-`comfy-guard.example.json`:
+`model-guard.example.json`:
 
 ```json
 {
@@ -115,7 +115,7 @@ the environment):
 | `GUARD_LISTEN` | `127.0.0.1:8090` | Where the guard listens |
 | `GUARD_UPSTREAM` | `http://127.0.0.1:8080` | llama-swap or any OpenAI-compatible server |
 | `COMFY_QUEUE_URL` | `http://127.0.0.1:8188/queue` | Busy signal endpoint |
-| `GUARD_MODELS` | `flash-next,Qwen3.8 Flash Next` | Comma-separated globs to guard (comfy condition, plus low_ram if set) |
+| `GUARD_MODELS` | *(empty)* | Comma-separated globs to guard (comfy condition, plus low_ram if set). Empty = no rules, everything forwarded |
 | `GUARD_RULES` | — | Per-model rules: `"glob=cond1\|cond2;glob2=cond3"` where conds are `comfy`, `low_ram`, `always`. Takes precedence over `GUARD_MODELS` |
 | `GUARD_MEM_MIN_GIB` | — | Threshold for the `low_ram` condition in env mode |
 | `GUARD_FAIL_OPEN` | `true` | Forward on condition-check failure |
@@ -149,13 +149,42 @@ Requires Rust (tested on 1.88.0). No other dependencies.
 cargo build --release
 GUARD_LISTEN=127.0.0.1:8090 \
 GUARD_UPSTREAM=http://127.0.0.1:8081 \
-GUARD_CONFIG=./comfy-guard.example.json \
-./target/release/comfy-guard
+GUARD_CONFIG=./model-guard.example.json \
+./target/release/model-guard
 ```
+
+## Guided setup
+
+`model-guard setup` is an interactive wizard that detects your environment
+and writes a config file for you:
+
+```sh
+./target/release/model-guard setup \
+    --upstream http://127.0.0.1:8081 \
+    --output ./model-guard.json
+```
+
+It will:
+
+1. **Detect** models advertised by the upstream's `/v1/models` endpoint,
+   `.gguf`/`.safetensors` files in common directories (`~/models`,
+   `~/.cache/llama.cpp`, ComfyUI's `models/diffusion_models`; add more with
+   `--scan-dir`), and whether a ComfyUI queue endpoint is reachable.
+2. **Ask which models to guard** — pick from the detected list by number,
+   type `all`, or add your own globs/names.
+3. **Ask which conditions** apply (ComfyUI queue busy, low RAM with a
+   threshold you choose, or always).
+4. **Ask about fail-open** behaviour.
+5. **Write the JSON config** (refusing to overwrite an existing file without
+   confirmation), ready to use via `GUARD_CONFIG=...`.
+
+Options: `--upstream URL`, `--comfy-url URL`, `--output PATH`,
+`--scan-dir DIR` (repeatable). Defaults come from `GUARD_UPSTREAM` /
+`COMFY_QUEUE_URL` if set in the environment.
 
 ## Deployment (systemd)
 
-`comfy-guard.service` runs it as a non-root user with `Restart=on-failure`,
+`model-guard.service` runs it as a non-root user with `Restart=on-failure`,
 ordered `After=llama-swap.service` with `Wants=llama-swap.service`. Note there
 is deliberately **no `ProtectHome=`** if your binary/env file live under a
 home directory.
@@ -169,8 +198,8 @@ box's layout but shows the shape of the change.
 ### Reverting
 
 ```sh
-sudo systemctl disable --now comfy-guard
-sudo rm /etc/systemd/system/comfy-guard.service
+sudo systemctl disable --now model-guard
+sudo rm /etc/systemd/system/model-guard.service
 sudo sed -i 's|--listen 127\.0\.0\.1:8081|--listen 0.0.0.0:8080|' \
     /etc/systemd/system/llama-swap.service \
     /etc/systemd/system/llama-swap.service.d/watch-config.conf
@@ -187,7 +216,7 @@ ss -tlnp | grep -E ':(8080|8081)\b'
   shows busy. Change the seed to force real work when testing the busy path.
 - A 60-step FLUX.2 klein render takes roughly 5–10 s; poll the queue quickly
   if you're racing the busy window.
-- `pkill -f comfy-guard` matches its own shell command line and kills the
+- `pkill -f model-guard` matches its own shell command line and kills the
   invoking shell — kill by PID instead.
 - To test the guard without loading a huge model, point `GUARD_UPSTREAM` at a
   throwaway fake upstream and check that blocked requests get 503 while

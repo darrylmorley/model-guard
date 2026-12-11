@@ -1,5 +1,5 @@
 [Unit]
-Description=comfy-guard: block LLM loads while ComfyUI renders
+Description=model-guard: block LLM loads while protected workloads are busy
 # Start after llama-swap (we forward to it) and once the network is up.
 After=network-online.target llama-swap.service
 Wants=llama-swap.service
@@ -8,8 +8,8 @@ Wants=llama-swap.service
 Type=simple
 User=darryl
 Group=darryl
-EnvironmentFile=/home/darryl/src/comfy-guard/comfy-guard.env
-ExecStart=/home/darryl/src/comfy-guard/target/release/comfy-guard
+EnvironmentFile=/home/darryl/src/model-guard/model-guard.env
+ExecStart=/home/darryl/src/model-guard/target/release/model-guard
 Restart=on-failure
 RestartSec=2
 # Hardening. NOTE: no ProtectHome= because the binary and env file live under
