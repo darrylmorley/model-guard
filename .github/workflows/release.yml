@@ -22,8 +22,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # zigbuild uses zig as a drop-in cross-linker, so no musl cross
+      # toolchains are needed (ring's build script finds a working cc).
+      - name: Install zig + cargo-zigbuild
+        run: |
+          pipx install ziglang
+          pipx install cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo zigbuild --release --target ${{ matrix.target }}
       - name: Package
         run: |
           cp target/${{ matrix.target }}/release/model-guard model-guard-${{ matrix.target }}
