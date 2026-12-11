@@ -1,10 +1,10 @@
 # comfy-guard
 
-A tiny (~230-line, 5 MB) Rust reverse proxy that sits in front of
-[llama-swap](https://github.com/mostlygeek/llama-swap) and refuses to load
-memory-hungry LLMs while [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
-is actively rendering — so a long image-generation job is never evicted from
-GPU memory by a large model load.
+A tiny (~500-line, 5 MB) Rust reverse proxy that sits in front of
+[llama-swap](https://github.com/mostlygeek/llama-swap) (or any
+OpenAI-compatible server) and blocks requests for configurable models while
+configurable conditions hold — so a big LLM load can't evict or disrupt a
+running job on a machine that shares GPU memory between workloads.
 
 ## Why this exists
 
@@ -30,7 +30,8 @@ llama-swap has no pre-load hook or "don't start this model right now" gate
 `on_startup` only, and the capacity router can't see ComfyUI's queue). So the
 guard sits in the middle and enforces the one rule neither tool can express:
 
-> **Don't load a guarded model while ComfyUI has anything in its queue.**
+> **Don't load a guarded model while the guard conditions say the machine is
+> busy.**
 
 ## What it does
 
@@ -38,27 +39,90 @@ guard sits in the middle and enforces the one rule neither tool can express:
 clients ──> comfy-guard  :8080  ──> llama-swap  :8081
               (this)                  (llama-swap's original port, moved)
                 │
-                └── GET http://127.0.0.1:8188/queue  (ComfyUI busy check)
+                └── condition checks (ComfyUI queue, /proc/meminfo, ...)
 ```
 
 - Only **POST** bodies are inspected; GETs (`/v1/models`, etc.) always pass
   through.
-- If the request's `model` field matches one of `GUARD_MODELS` **and**
-  ComfyUI's `/queue` shows anything in `queue_running` or `queue_pending`,
-  the request is rejected with HTTP 503:
+- If the request's `model` field matches a guard rule (glob pattern) **and**
+  any of that rule's conditions is busy, the request is rejected with HTTP 503:
 
   ```json
-  {"error":{"message":"ComfyUI is busy rendering; this model is blocked to protect the running job. Retry shortly.","type":"comfy_guard"}}
+  {"error":{"message":"comfy-guard: ComfyUI queue is busy; request blocked to protect the running job. Retry shortly.","type":"comfy_guard"}}
   ```
 
 - Otherwise the request is forwarded untouched — including the `Authorization`
   header, so llama-swap's own auth still applies end-to-end.
-- **Fail open** (default): if the ComfyUI queue check itself fails, the request
-  is forwarded. ComfyUI being down should not take the LLM API down with it.
-  Set `GUARD_FAIL_OPEN=false` if you'd rather block on uncertainty.
+- **Fail open** (default): if a condition check itself fails (endpoint down,
+  non-2xx response, unparseable body), the request is forwarded. A broken
+  ComfyUI should not take the LLM API down with it. Set `fail_open: false`
+  (or `GUARD_FAIL_OPEN=false`) to block when the machine state is unknown.
 - Streaming responses (SSE token streams) are proxied through as a byte
   stream; request bodies are buffered up to 32 MiB just to read the `model`
   field.
+
+## Guard rules and conditions
+
+A **rule** pairs a model glob pattern with one or more **conditions**. A model
+is blocked if any matching rule has any busy condition.
+
+Model patterns support `*` (any run of characters) and `?` (one character);
+plain strings match exactly, so `flash-next` behaves as before.
+
+Built-in condition kinds:
+
+| Kind | Busy when | Notes |
+|---|---|---|
+| `comfyui_queue` | `queue_running` or `queue_pending` is non-empty | `url` optional, defaults to `http://127.0.0.1:8188/queue` |
+| `mem_available_below_gib` | `MemAvailable` in `/proc/meminfo` is below `gib` | works on any Linux box, no ComfyUI needed |
+| `always` | never idle | unconditional block |
+
+### Config file (recommended)
+
+Set `GUARD_CONFIG=/path/to/config.json`. The file is **hot-reloaded** on
+change (polled every 2 s): invalid edits are rejected and the last valid
+config stays in effect; deleting the file also keeps the last valid config
+(deliberately fail-safe — re-creating it reloads). See
+`comfy-guard.example.json`:
+
+```json
+{
+  "fail_open": true,
+  "conditions": {
+    "comfy":   [{ "kind": "comfyui_queue", "url": "http://127.0.0.1:8188/queue" }],
+    "low_ram": [{ "kind": "mem_available_below_gib", "gib": 20 }]
+  },
+  "rules": [
+    { "model": "flash-next", "conditions": ["comfy"] },
+    { "model": "*-35b-*",    "conditions": ["comfy", "low_ram"] },
+    { "model": "gemma*",     "conditions": ["always"] }
+  ]
+}
+```
+
+Rules may reference named condition sets from `conditions`, or the built-ins
+`always` and `comfy` (default URL) directly. `low_ram` needs a threshold, so
+it must be defined explicitly.
+
+### Environment variables (fallback / simple cases)
+
+Used when `GUARD_CONFIG` is unset, or as the base that a config file
+overrides (`rules` and `fail_open` only; `listen`/`upstream` always come from
+the environment):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GUARD_LISTEN` | `127.0.0.1:8090` | Where the guard listens |
+| `GUARD_UPSTREAM` | `http://127.0.0.1:8080` | llama-swap or any OpenAI-compatible server |
+| `COMFY_QUEUE_URL` | `http://127.0.0.1:8188/queue` | Busy signal endpoint |
+| `GUARD_MODELS` | `flash-next,Qwen3.8 Flash Next` | Comma-separated globs to guard (comfy condition, plus low_ram if set) |
+| `GUARD_RULES` | — | Per-model rules: `"glob=cond1\|cond2;glob2=cond3"` where conds are `comfy`, `low_ram`, `always`. Takes precedence over `GUARD_MODELS` |
+| `GUARD_MEM_MIN_GIB` | — | Threshold for the `low_ram` condition in env mode |
+| `GUARD_FAIL_OPEN` | `true` | Forward on condition-check failure |
+
+**Important:** if you guard by llama-swap model name, cover *both* the config
+key and its `useModelName`, because clients may use either — or use a glob
+that matches both.
 
 ## What it suits
 
@@ -70,26 +134,12 @@ clients ──> comfy-guard  :8080  ──> llama-swap  :8081
   enforcement server-side.
 - **llama-swap users** who want a pre-load gate without patching llama-swap.
   It's a pure passthrough proxy: any OpenAI-compatible client works unchanged.
+- **Plain memory-pressure guards**: with just the `mem_available_below_gib`
+  condition it protects *any* workload on any Linux box, ComfyUI or not.
 
-It is *not* a memory manager, scheduler, or VRAM optimizer — it enforces one
-binary rule and otherwise stays out of the way. If your box has enough memory
-for everything concurrently, you don't need it.
-
-## Configuration
-
-All configuration is environment variables (see `comfy-guard.env`):
-
-| Variable | Example | Meaning |
-|---|---|---|
-| `GUARD_LISTEN` | `0.0.0.0:8080` | Where the guard listens |
-| `GUARD_UPSTREAM` | `http://127.0.0.1:8081` | llama-swap (or anything OpenAI-compatible) |
-| `COMFY_QUEUE_URL` | `http://127.0.0.1:8188/queue` | Busy signal endpoint |
-| `GUARD_MODELS` | `flash-next,Qwen3.8 Flash Next` | Comma-separated blocked model names |
-| `GUARD_FAIL_OPEN` | `true` | Forward on queue-check failure |
-
-**Important:** `GUARD_MODELS` must cover *both* the llama-swap config key and
-its `useModelName`, because clients may reference the model by either string.
-In this deployment that was `flash-next` and `Qwen3.8 Flash Next`.
+It is *not* a memory manager, scheduler, or VRAM optimizer — it enforces
+configurable binary rules and otherwise stays out of the way. If your box has
+enough memory for everything concurrently, you don't need it.
 
 ## Build & run
 
@@ -99,8 +149,7 @@ Requires Rust (tested on 1.88.0). No other dependencies.
 cargo build --release
 GUARD_LISTEN=127.0.0.1:8090 \
 GUARD_UPSTREAM=http://127.0.0.1:8081 \
-COMFY_QUEUE_URL=http://127.0.0.1:8188/queue \
-GUARD_MODELS=flash-next,Qwen3.8\ Flash\ Next \
+GUARD_CONFIG=./comfy-guard.example.json \
 ./target/release/comfy-guard
 ```
 
@@ -140,8 +189,8 @@ ss -tlnp | grep -E ':(8080|8081)\b'
   if you're racing the busy window.
 - `pkill -f comfy-guard` matches its own shell command line and kills the
   invoking shell — kill by PID instead.
-- To test the guard without loading a 94 GiB model, point `GUARD_UPSTREAM` at
-  a throwaway fake upstream and check that blocked requests get 503 while
+- To test the guard without loading a huge model, point `GUARD_UPSTREAM` at a
+  throwaway fake upstream and check that blocked requests get 503 while
   forwarded ones reach the fake.
 
 ## Verified behaviour
@@ -153,3 +202,7 @@ ss -tlnp | grep -E ':(8080|8081)\b'
 | idle again | POST guarded model | forwarded |
 | any | POST unguarded model | always forwarded |
 | any | GET `/v1/models` | always forwarded |
+| any | POST model matching a glob (`qwen*`, `*-35b-*`) | guarded per rule |
+| any | condition check fails, fail-open | forwarded |
+| any | condition check fails, fail-closed | 503 blocked |
+| config file edited | — | hot-reloaded within ~2 s; invalid edits rejected |

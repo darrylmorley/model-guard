@@ -1,0 +1,17 @@
+{
+  "fail_open": true,
+  "conditions": {
+    "comfy": [
+      { "kind": "comfyui_queue", "url": "http://127.0.0.1:8188/queue" }
+    ],
+    "low_ram": [
+      { "kind": "mem_available_below_gib", "gib": 20 }
+    ]
+  },
+  "rules": [
+    { "model": "flash-next",            "conditions": ["comfy"] },
+    { "model": "Qwen3.8 Flash Next",    "conditions": ["comfy"] },
+    { "model": "*-35b-*",               "conditions": ["comfy", "low_ram"] },
+    { "model": "gemma*",                "conditions": ["always"] }
+  ]
+}
