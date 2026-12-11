@@ -189,11 +189,17 @@ ordered `After=llama-swap.service` with `Wants=llama-swap.service`. Note there
 is deliberately **no `ProtectHome=`** if your binary/env file live under a
 home directory.
 
-`deploy.sh` performs the one-time cutover used on this machine: install the
-unit, move llama-swap's `--listen` from `:8080` to `127.0.0.1:8081` (in both
-the main unit *and* any drop-in that overrides `ExecStart` — the drop-in is
-the effective one), then start and enable the guard. It's specific to this
-box's layout but shows the shape of the change.
+The unit file in the repo is a **template**: `__USER__` and `__HOME__` are
+placeholders for the service user and home directory. `deploy.sh` substitutes
+them (defaulting to the current user and `$HOME`, overridable via
+`GUARD_USER`/`GUARD_HOME`) and installs the result.
+
+`deploy.sh` performs the one-time cutover used on the original deployment:
+install the unit, move llama-swap's `--listen` from `:8080` to
+`127.0.0.1:8081` (in both the main unit *and* any drop-in that overrides
+`ExecStart` — the drop-in is the effective one), then start and enable the
+guard. The llama-swap steps are specific to that layout; adapt or skip them
+for your own setup.
 
 ### Reverting
 

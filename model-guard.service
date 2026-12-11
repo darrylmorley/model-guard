@@ -6,14 +6,14 @@ Wants=llama-swap.service
 
 [Service]
 Type=simple
-User=darryl
-Group=darryl
-EnvironmentFile=/home/darryl/src/model-guard/model-guard.env
-ExecStart=/home/darryl/src/model-guard/target/release/model-guard
+User=__USER__
+Group=__USER__
+EnvironmentFile=__HOME__/src/model-guard/model-guard.env
+ExecStart=__HOME__/src/model-guard/target/release/model-guard
 Restart=on-failure
 RestartSec=2
 # Hardening. NOTE: no ProtectHome= because the binary and env file live under
-# /home/darryl; ProtectHome would make them unreadable to the service.
+# the user's home; ProtectHome would make them unreadable to the service.
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes

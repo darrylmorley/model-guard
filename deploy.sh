@@ -5,17 +5,26 @@
 #     bash ~/src/model-guard/deploy.sh
 #
 # It will prompt for your sudo password. Each step is echoed so you can see
-# where it is. If anything fails, the script stops (set -e) and you can use the
-# revert block from the chat to back out.
+# where it is. If anything fails, the script stops (set -e).
+#
+# The unit file in this repo is a template: __USER__ and __HOME__ are
+# substituted below. Override the defaults with environment variables if your
+# setup differs, e.g.:
+#     GUARD_USER=llm GUARD_HOME=/opt/model-guard bash deploy.sh
 set -euo pipefail
 
-echo "==> 1/5  Install model-guard.service"
-sudo install -m 644 -o root -g root \
-  /home/darryl/src/model-guard/model-guard.service \
-  /etc/systemd/system/model-guard.service
+GUARD_USER="${GUARD_USER:-$(id -un)}"
+GUARD_HOME="${GUARD_HOME:-$HOME}"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "==> 1/5  Install model-guard.service (user=$GUARD_USER home=$GUARD_HOME)"
+sed -e "s|__USER__|$GUARD_USER|g" -e "s|__HOME__|$GUARD_HOME|g" \
+  "$REPO_DIR/model-guard.service" | sudo tee /etc/systemd/system/model-guard.service > /dev/null
+sudo chown root:root /etc/systemd/system/model-guard.service
+sudo chmod 644 /etc/systemd/system/model-guard.service
 
 echo "==> 2/5  Move llama-swap to 8081 (main unit + the drop-in that overrides it)"
-sudo sed -i 's|--listen 0\.0\.0\.0:8080|--listen 127.0.0.1:8081|' \
+sudo sed -i 's|--listen 0\.0\.0\.0:8080|--listen 127\.0\.0\.1:8081|' \
   /etc/systemd/system/llama-swap.service \
   /etc/systemd/system/llama-swap.service.d/watch-config.conf
 
