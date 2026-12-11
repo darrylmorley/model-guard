@@ -37,6 +37,7 @@ jobs:
           echo "$SHA  zig.tar.xz" | sha256sum -c
           tar xJf zig.tar.xz
           echo "$PWD/zig-${ARCH}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          export PATH="$PWD/zig-${ARCH}-linux-${ZIG_VERSION}:$PATH"
           zig version
       - name: Install cargo-zigbuild
         run: pipx install cargo-zigbuild
