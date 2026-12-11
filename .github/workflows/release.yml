@@ -24,11 +24,15 @@ jobs:
           targets: ${{ matrix.target }}
       # zigbuild uses zig as a drop-in cross-linker, so no musl cross
       # toolchains are needed (ring's build script finds a working cc).
-      - name: Install zig + cargo-zigbuild
+      - name: Install zig
         run: |
-          pipx install ziglang
-          pipx install cargo-zigbuild
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ZIG_VERSION=0.14.1
+          ARCH=$(uname -m)
+          curl -sL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-${ARCH}-${ZIG_VERSION}.tar.xz" | tar xJ
+          echo "$PWD/zig-linux-${ARCH}-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          zig version
+      - name: Install cargo-zigbuild
+        run: pipx install cargo-zigbuild
       - name: Build
         run: cargo zigbuild --release --target ${{ matrix.target }}
       - name: Package
