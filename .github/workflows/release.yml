@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runs-on: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          cp target/${{ matrix.target }}/release/model-guard model-guard-${{ matrix.target }}
+          tar czf model-guard-${{ matrix.target }}.tar.gz model-guard-${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-guard-${{ matrix.target }}
+          path: model-guard-${{ matrix.target }}.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" *.tar.gz \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Static musl binaries (no glibc/OpenSSL dependency) for x86_64 and aarch64 Linux.
+
+          Install:
+          \`\`\`sh
+          tar xzf model-guard-<target>.tar.gz
+          sudo install -m 755 model-guard-<target> /usr/local/bin/model-guard
+          model-guard setup
+          \`\`\`"
